@@ -8,17 +8,44 @@ const fs = require("fs");
 // Load env vars
 dotenv.config();
 
+// Validate critical environment variables on startup
+const REQUIRED_ENV = ["JWT_SECRET", "MONGO_URI"];
+const missing = REQUIRED_ENV.filter((key) => !process.env[key]);
+if (missing.length > 0) {
+  console.error(`\n❌ Missing required environment variables: ${missing.join(", ")}`);
+  console.error("   Add them to your backend/.env file and restart the server.\n");
+  process.exit(1);
+}
+
+let mongod = null;
+
 // Connect to database
 const connectDB = async () => {
+  const uri = process.env.MONGO_URI || "mongodb://127.0.0.1:27017/uni_lost_found";
   try {
-    await mongoose.connect(process.env.MONGO_URI, {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
+    console.log(`Connecting to MongoDB at: ${uri}...`);
+    await mongoose.connect(uri, {
+      serverSelectionTimeoutMS: 2500,
     });
     console.log("✓ MongoDB Connected");
   } catch (error) {
-    console.error("MongoDB connection error:", error.message);
-    process.exit(1);
+    console.warn("⚠️ Could not connect to local/external MongoDB:", error.message);
+    try {
+      console.log("Starting in-memory MongoDB fallback server...");
+      const { MongoMemoryServer } = require("mongodb-memory-server");
+      mongod = await MongoMemoryServer.create({
+        binary: {
+          version: "7.0.14",
+        },
+      });
+      const memoryUri = mongod.getUri();
+      await mongoose.connect(memoryUri);
+      console.log(`✓ Connected to In-Memory MongoDB at ${memoryUri}`);
+    } catch (fallbackError) {
+      console.error("MongoDB connection error:", fallbackError.message);
+      console.error("\nPlease make sure MongoDB is running or configure MONGO_URI in .env");
+      process.exit(1);
+    }
   }
 };
 
@@ -35,12 +62,17 @@ connectDB();
 const app = express();
 
 // Middleware
-app.use(
-  cors({
-    origin: "http://localhost:5173",
-    credentials: true,
-  }),
-);
+const corsOptions = {
+  origin: (origin, callback) => {
+    callback(null, true);
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "Accept"],
+};
+
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ limit: "10mb", extended: true }));
@@ -76,7 +108,24 @@ app.use((req, res) => {
 
 const PORT = process.env.PORT || 5001;
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`✓ Server running on port ${PORT}`);
   console.log(`✓ API available at http://localhost:${PORT}/api`);
 });
+
+const gracefulShutdown = async () => {
+  server.close(async () => {
+    try {
+      await mongoose.disconnect();
+      if (mongod) {
+        await mongod.stop();
+      }
+    } catch (e) {
+      // ignore
+    }
+    process.exit(0);
+  });
+};
+
+process.on("SIGINT", gracefulShutdown);
+process.on("SIGTERM", gracefulShutdown);
